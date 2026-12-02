@@ -1,237 +1,162 @@
-# 🌐 企業級 Monorepo 多專案 Docker 總管架構指南
+# Shen-Web Monorepo 架構指南
 
-本專案採用 **Monorepo（單一程式碼庫）** 與 **Docker 雙檔架構（Multi-file Architecture）**，將三個核心子專案統整於同一個根目錄下進行中央調度與統一管理：
-
-1. **主作品集網站 (`portfolio`)**：Next.js 前端應用程式。
-2. **AI 平台 (`ai-platform`)**：包含 Next.js 前端與 Python FastAPI 後端。
-3. **AI 儀表板 (`ai-dashboard`)**：包含 Next.js (pnpm) 前端與 Python FastAPI 後端（含 SQLite `/data` 磁碟區持久化）。
+本專案為整合多項 Web 與 AI 應用的 **Monorepo**，透過 **Docker Compose 雙檔分離架構**（Production / Development）、**Profile 服務隔離**、中央 **Nginx 反向代理閘道** 與 **Cloudflare Tunnel** 進行統一編排與部署。
 
 ---
 
-## 🏗️ 雙檔架構運作原理 (Dual-File Architecture)
+## 系統架構與服務總覽
 
-為了徹底解離 **「本地快速開發」** 與 **「正式高資安部署」**，我們不使用可能導致正式伺服器誤載開發設定的預設隱式檔，而是採用明確的雙檔分離模式：
+### 流量與依賴架構
 
-* **`docker-compose.yml`（基礎生產版）**：
-  * 專門供 **正式生產環境（Production）** 使用。
-  * 採用多階段打包（Standalone Build），**不映射任何獨立 Port**，所有外網流量統一走中央 Nginx 閘道器 (Port 80/443) 與 Cloudflare Tunnel 進行子網域分流。
-* **`docker-compose.dev.yml`（本機開發補丁檔）**：
-  * 專門供 **本機開發測試（Development）** 使用。
-  * 自動為各專案補上 **獨立 Ports 映射**（如 `3000`、`3001`、`3002`）以及 **`volumes` 程式碼目錄即時掛載**（實現儲存即更新的 Hot-Reload 熱重載）。
+```mermaid
+flowchart LR
+    Client["External / Local Client"] --> CF["cloudflared (Cloudflare Tunnel)"]
+    Client -->|":80 / :443"| GW["gateway (Nginx)"]
+    CF --> GW
+
+    GW -->|"shenyang.win / portfolio.local"| PF["portfolio (:3000)"]
+    GW -->|"ai-platform.shenyang.win / ai-platform.local"| AIPF["ai-platform-frontend (:3000)"]
+    GW -->|"ai-platform.*/api/"| AIPB["ai-platform-backend (:8000)"]
+    GW -->|"ai-dashboard.shenyang.win / ai-dashboard.local"| AIDB_F["ai-dashboard-frontend (:3000)"]
+    GW -->|"ai-dashboard.*/api/"| AIDB_B["ai-dashboard-backend (:8000)"]
+
+    AIPF -.->|"Server Proxy"| AIPB
+    AIPB -->|"Local LLM"| OLL["ollama (:11434)"]
+```
+
+### 服務矩陣
+
+| 服務 / 專案 | Profile | 正式公開網址 | 技術棧 | 說明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`portfolio`** | `portfolio` | https://shenyang.win | Next.js 16 (React 19), Tailwind CSS v4, Supabase, Resend | 個人作品集與聯絡入口網站 |
+| **`ai-platform`** | `ai-platform` | https://ai-platform.shenyang.win | Next.js 16 + FastAPI, Supabase (Auth / Postgres), Gemini, Ollama | AI 工作區（多模型對話、RAG、提示詞庫、JWT / Google / 訪客驗證） |
+| **`ollama`** | `ai-platform` | *(內部服務)* | Ollama (`qwen2.5:3b` 預設) | 本機 LLM 推論引擎，供 `ai-platform-backend` 呼叫 |
+| **`ai-dashboard`** | `ai-dashboard` | https://ai-dashboard.shenyang.win | Next.js 16 (`pnpm`) + FastAPI, scikit-learn, OpenAI / Anthropic | AI 客戶流失預測與營運遙測儀表板 |
+| **`gateway`** | *(預設啟動)* | — | Nginx | 中央反向代理，負責網域分流、WebSocket 升級與 SSE 串流轉發 |
+| **`cloudflared`** | *(預設啟動)* | — | Cloudflare Tunnel | 安全內網穿透對外入口（無需暴露實體主機連接埠） |
 
 ---
 
-## 📁 1. 專案目錄與檔案結構
+## 目錄結構
 
 ```text
-my-web-empire/                    # 總根目錄 (司令部)
-├── docker-compose.yml             # 1. 基礎生產 Docker Compose 檔
-├── docker-compose.dev.yml         # 2. 本機開發擴充補丁檔 (Dev Patch)
-├── nginx.conf                     # 中央 Nginx 反向代理與子網域分流設定檔
-├── .env                           # 全局共用環境變數 (如 Cloudflare Tunnel Token)
-├── README.md                      # 專案總管說明文件
-│
-├── portfolio/                     # 1. 主作品集專案 (Next.js)
-│   ├── Dockerfile
-│   ├── .dockerignore
-│   └── package.json
-│
-├── ai-platform/                   # 2. AI 平台專案
-│   ├── .env
-│   ├── backend/                   # Python FastAPI 後端
-│   │   ├── Dockerfile
-│   │   └── requirements.txt
-│   └── frontend/                  # Next.js 前端 (Standalone 模式)
-│       ├── Dockerfile
-│       └── package.json
-│
-└── ai-dashboard/                  # 3. AI 儀表板專案
-    ├── .env
-    ├── backend/                   # Python FastAPI 後端
-    │   ├── Dockerfile
-    │   └── main.py
-    └── frontend/                  # Next.js 前端 (pnpm 支援)
-        ├── Dockerfile
-        └── package.json
+Shen-Web/
+├── docker-compose.yml          # 基礎生產環境編排（Standalone、Healthcheck、無開發埠映射）
+├── docker-compose.dev.yml      # 本機開發補丁（程式碼掛載 Hot-Reload、127.0.0.1 開發埠）
+├── nginx.conf                  # 中央 Nginx 反向代理與子網域路由設定
+├── .env                        # 全局環境變數（TUNNEL_TOKEN、OLLAMA_CHAT_MODEL 等）
+├── .gitattributes              # 強制 *.sh / Dockerfile* / *.yml / nginx.conf 使用 LF 換行
+├── docker/ollama/              # Ollama 客製映像與啟動腳本
+├── supabase/                   # 本機 Supabase CLI 設定
+├── portfolio/                  # 主作品集專案 (Next.js)
+├── ai-platform/                # AI 平台專案 (frontend/ + backend/ + supabase/ + .env.example)
+└── ai-dashboard/               # AI 儀表板專案 (frontend/ + backend/)
 ```
 
 ---
 
-## 💻 3. 本地開發與測試流程
+## 環境準備與變數設定
 
-在本機進行程式開發時，請同時載入基礎檔與開發檔：
+### 前置需求
+- **Docker Engine / Docker Desktop**（含 Docker Compose v2）
+- 若需操作本機資料庫遷移，需安裝 **Supabase CLI**
 
-### 🔹 前置指令：徹底清除一切所有專案的任何啟動內容
-在終端機中按下 `Ctrl + C`，或另開終端機執行：
+### 環境變數檔案
+啟動前請確認以下 `.env` 檔案已就緒（皆已納入 `.gitignore`，請勿提交至版本庫）：
+
+1. **根目錄 `.env`**：設定 `TUNNEL_TOKEN`（Cloudflare Tunnel），可選 `OLLAMA_CHAT_MODEL`（預設 `qwen2.5:3b`）、`OLLAMA_HOST_PORT`（預設 `11434`）。
+2. **`portfolio/.env`**：Supabase 與 Resend 等作品集所需變數。
+3. **`ai-platform/.env`**：請複製 `ai-platform/.env.example` 並填入實際值：
+   - **建置期變數**（Next.js 會在 `docker build` 階段內嵌）：`NEXT_PUBLIC_SUPABASE_URL`、`NEXT_PUBLIC_SUPABASE_ANON_KEY`、`NEXT_PUBLIC_GOOGLE_CLIENT_ID`、`NEXT_PUBLIC_API_BASE_URL`。
+   - **執行期變數**：`DATABASE_URL`（Docker 內請使用 Supabase **Session pooler** 連線字串，避免純 IPv6 直連問題）、`SUPABASE_JWKS_URL`、`SUPABASE_JWT_ISSUER`、`APP_JWT_SECRET`（至少 32 字元隨機密鑰）、`GEMINI_API_KEY`、`CORS_ALLOWED_ORIGINS`。
+4. **`ai-dashboard/.env`**：後端 LLM API 金鑰與相關設定。
+
+---
+
+## 本機開發指南
+
+開發模式需同時載入 `docker-compose.yml` 與 `docker-compose.dev.yml`，並透過 `--profile` 指定欲啟動的服務群組。
+
+### 啟動服務
+
 ```bash
-docker stop $(docker ps -q) 2>/dev/null; docker system prune -a --volumes -f
+# 啟動所有服務（含熱重載與本機開發埠）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" up --build -d
+
+# 僅啟動特定專案（可替換為 portfolio / ai-platform / ai-dashboard）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile ai-platform up --build -d
 ```
-徹底清理殘留的容器與孤兒網路：
-```bash
-docker compose -f docker-compose.yml -f docker-compose.dev.yml down --remove-orphans
-```
 
-### 🔹 專案開發前必需確認supabase資料表已建立且服務連線是否成功
-https://docs.google.com/document/d/1EeXTxz0sD8CIWdXSQGXvpSFZSm3h2BTN-6Tt_28ZOdw/edit?tab=t.0
+### 開發端點對照表
 
-### 🔹 開發模式啟動指令（含熱重載與 Port 映射）
-* **啟動supabase與所有子專案**：
-  ```bash
-  supabase db push　&& supabase start && docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" up --build -d
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" up --build -d
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+所有開發埠皆僅綁定 `127.0.0.1`：
 
-  - 修改docker檔案之後：
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml down
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" build --no-cache
-  ```
-* **僅啟動主作品集 (`portfolio`)**：
-  ```bash
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile portfolio up --build -d
-  ```
-* **僅啟動 AI 平台 (`ai-platform`)**：
-  ```bash
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile ai-platform up --build -d
-  ```
-* **僅啟動 AI 儀表板 (`ai-dashboard`)**：
-  ```bash
-  docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile ai-dashboard up --build -d
-  ```
-
-### 🔹 檢視日誌與停止服務指令
-* **查看即時動態日誌**（按下 `Ctrl+C` 可安全退出，容器持續於背景運行）：
-  ```bash
-  docker compose logs -f
-  ```
-* **停止並移除所有容器與網路**：
-  ```bash
-  docker compose down
-  ```
-* **重新啟動 Docker 服務**：
-  ```bash
-  sudo systemctl restart docker
-  ```
-
-### 🌐 本地網頁開發直連測試地址
-啟動後，不需要透過 Nginx 或 `.local` 網域，直接在瀏覽器輸入以下連接埠即可測試：
-
-| 專案名稱 | 開發環境前端測試網址 | 開發環境後端 API 文件網址 | 熱重載 (Hot-Reload) |
+| 專案 | 前端直連網址 | 後端 API 文件 (Swagger) | Nginx 本機網域（需設定 `hosts`） |
 | :--- | :--- | :--- | :--- |
-| **主作品集** | `http://localhost:3000` | N/A | 支援 (`./portfolio`) |
-| **AI 平台** | `http://localhost:3001` | `http://localhost:8000/docs` | 支援 (`./ai-platform`) |
-| **AI 儀表板** | `http://localhost:3002` | `http://localhost:8002/docs` | 支援 (`./ai-dashboard`) |
+| **`portfolio`** | `http://localhost:3000` | N/A | `http://portfolio.local` |
+| **`ai-platform`** | `http://localhost:3001` | `http://localhost:8000/docs` | `http://ai-platform.local` |
+| **`ai-dashboard`** | `http://localhost:3002` | `http://localhost:8002/docs` | `http://ai-dashboard.local` |
+
+### 常用開發維運指令
+
+```bash
+# 查看即時日誌
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" logs -f
+
+# 停止並移除開發容器與孤兒網路
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" down --remove-orphans
+
+# 修改 Dockerfile 後強制無快取重建
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" build --no-cache
+```
 
 ---
 
-## 🚀 4. 正式生產環境部署流程
+## 正式環境部署
 
-當需要將程式碼部署至正式伺服器時，**不需要載入 `docker-compose.dev.yml`**：
+正式部署**不可載入 `docker-compose.dev.yml`**，且須同時傳入 `.env` 與 `ai-platform/.env`，確保 Next.js 建置期可正確讀取 `NEXT_PUBLIC_*` 變數：
 
-### 🔹 正式打包啟動指令
 ```bash
+# 若先前曾執行過開發模式，請先清除開發容器
+docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" down --remove-orphans
+
+# 建置並啟動正式環境
 docker compose --env-file .env --env-file ai-platform/.env --profile "*" up --build -d
 ```
-*Docker 將會完全忽略開發補丁檔，自動採用安全且經過獨立打包的生產環境模式，並由中央 Nginx 閘道器進行 `80`/`443` 網域分流處理。*
 
-以上指令在 Windows (PowerShell)、Ubuntu、macOS 的終端機皆可直接執行（Windows 需先啟動 Docker Desktop）。已實測 `docker compose ... --profile "*" build` 可成功建置所有映像。
+### 正式環境維運指令
 
-### 🔹 其他常用正式指令
 ```bash
-# 只打包、不啟動（驗證建置是否成功）
+# 僅驗證映像檔建置
 docker compose --env-file .env --env-file ai-platform/.env --profile "*" build
 
-# 更新程式碼後重新打包並重啟
-docker compose --env-file .env --env-file ai-platform/.env --profile "*" up --build -d
-
-# 確認所有容器皆為 healthy
+# 檢查各服務與 Healthcheck 狀態
 docker compose --profile "*" ps
 
-# 查看閘道器 / 服務日誌
+# 檢視中央 Nginx 閘道器日誌
 docker compose --profile "*" logs -f gateway
 
-# 停止並移除容器
+# 停止所有服務
 docker compose --profile "*" down --remove-orphans
 ```
-> 從開發模式切換到正式模式時，請先執行 `docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile "*" down --remove-orphans`，再執行上方正式指令，避免沿用開發用容器。
 
-### 🔹 提示詞庫限制
-AI 平台「提示詞庫與設定」最多儲存 10 筆（前後端皆限制）；超過時後端回傳 409，畫面提示先刪除再新增。
-
-AI 平台前端的 Supabase URL 與 anon key 會在 Next.js 建置時嵌入前端，因此上述指令會從 `ai-platform/.env` 讀取建置變數；`env_file` 僅供容器執行時使用，不能取代建置參數。缺少任一變數時，映像建置會明確失敗，而不會產生無法登入的網站。正式環境的後端代理使用 Docker 內部服務名稱；直接在主機執行前端開發伺服器時則預設連線 `http://localhost:8000`。
-
-AI 平台訪客登入由後端簽發專用展示帳號的系統 JWT，不依賴公開的 Supabase 密碼。請在 `ai-platform/.env` 設定至少 32 字元的隨機 `APP_JWT_SECRET`，並確保資料庫中指定的展示帳號仍存在、信箱已驗證且未停權。此帳號及其資料由所有訪客共用，請勿存放私人或敏感資料；訪客可使用一般 API 操作共用資料。系統 JWT 登出只清除目前瀏覽器的憑證，已複製的憑證會在到期前仍有效（預設 12 小時），不支援撤銷其他裝置。
+> **啟動順序**：各服務皆透過 `healthcheck` 串接依賴：`ollama` → `ai-platform-backend` → `ai-platform-frontend`；`ai-dashboard-backend` → `ai-dashboard-frontend`。首次啟動 `ollama` 時會在背景拉取 `OLLAMA_CHAT_MODEL`，需稍候片刻。
 
 ---
 
-## 🛠️ 5. 常見問題與疑難排解 (Troubleshooting)
+## 重要架構規範與疑難排解
 
-### 忘記密碼（重設連結）設定
-
-忘記密碼會寄出「重設密碼連結」，點擊後直接登入並提示盡快修改密碼。連結會導回使用者目前的網址（本機 http://localhost:3001/、正式網域等），因此請到 Supabase 後台 **Authentication → URL Configuration → Redirect URLs** 加入所有會使用的網址（例如 http://localhost:3001/**、https://ai-platform.shenyang.win/**），否則連結會回到 Site URL。Supabase 內建 SMTP 有寄送上限且僅能寄給團隊成員，正式環境建議設定自訂 SMTP。
-
-開發環境（docker-compose.dev.yml）的 AI 平台前端以 --webpack 搭配 WATCHPACK_POLLING 啟動，確保 Windows / macOS 的掛載目錄也能熱更新；所有開發埠都只綁定 127.0.0.1。範本請見 i-platform/.env.example。
-
-### Q1：執行 `docker compose up -d` 後沒有任何容器啟動？
-* **原因**：所有服務均設定了 `profiles` 隔離。若未帶入 `--profile` 參數，Docker 預設不會啟動任何帶有 profile 宣告的服務。
-* **解法**：執行指令時必須加上 Profile 名稱或萬用字元，例如：`docker compose --profile "*" up -d`。
-
-### Q2：為什麼在瀏覽器輸入 `ai-platform.local` 卻顯示無法連線？
-* **原因**：可能是忘記在電腦的 `hosts` 檔案中加入對應設定，或是中央 Nginx 閘道器容器還沒啟動。
-* **解法**：
-  1. 確認 hosts 檔案已寫入 `127.0.0.1 portfolio.local ai-platform.local ai-dashboard.local`。Windows 檔案位置為 `C:\Windows\System32\drivers\etc\hosts`（需以系統管理員權限編輯）；Linux/macOS 使用 `/etc/hosts`。
-  2. 確認總 `docker-compose.yml` 中的 Nginx 網關服務已開啟並佔用 Port 80。
-
-### Q3：Next.js 打包建置時出現 `"/app/.next/standalone": not found`？
-* **原因**：Dockerfile 採用了 Standalone 獨立輸出優化，但 Next.js 專案未啟用該模式。
-* **解法**：請開啟子專案前端的 `next.config.js` (或 `.mjs` / `.ts`)，確認已包含以下設定：
-  ```javascript
-  const nextConfig = {
-    output: "standalone",
-  };
-  module.exports = nextConfig;
-  ```
-
-### Q4：Nginx 啟動失敗並報錯 `[emerg] "events" directive is not allowed here`？
-* **原因**：完整的 `nginx.conf` 設定檔包含了 `events { ... }` 頂層區塊，但被掛載到了 `/etc/nginx/conf.d/default.conf`。
-* **解法**：在 `docker-compose.yml` 中將掛載目標修改為覆蓋 Nginx 主設定檔：
-  ```yaml
-  volumes:
-    - ./nginx.conf:/etc/nginx/nginx.conf:ro
-  ```
-
-### Q5：修改了子專案程式碼，重啟後網頁卻沒有更新？
-* **原因**：Docker 生產環境映像檔在 Build 階段就已將程式碼寫入快取中。
-* **解法**：重啟時必須加上 `--build` 參數強制重新編譯：
-  ```bash
-  docker compose --profile "*" up --build -d
-  ```
-
-### Q6：後端 SQLite 或模型資料在重啟容器後遺失？
-* **原因**：未配置 Docker Volume 進行實體持久化。
-* **解法**：請確認 `docker-compose.yml` 中後端服務有正確設定 Volume 掛載，例如：
-  ```yaml
-  volumes:
-    - ai-dashboard-db-data:/data
-  ```
-### Q7：Ollama 啟動出現 `exec /entrypoint.sh: no such file or directory`？
-原因是 Windows 檢出時 `entrypoint.sh` 被轉成 CRLF 換行。現已以 `.gitattributes` 強制 `*.sh`、`Dockerfile*`、`*.yml`、`nginx.conf` 使用 LF，且 `docker/ollama/Dockerfile` 會再去除 `\r`。若仍遇到，執行 `git add --renormalize .` 後重新 `docker compose build --no-cache ollama`。
-
-### Q8：ai-platform 登入後出現「登入已過期或尚未登入」？
-前端使用的 Supabase 專案必須與後端一致。`ai-platform/.env` 需設定遠端專案的 `DATABASE_URL`（Docker 內請用 Supabase **Session pooler** 連線字串，直連主機僅支援 IPv6）、`SUPABASE_JWKS_URL`（`https://<ref>.supabase.co/auth/v1/.well-known/jwks.json`）與 `SUPABASE_JWT_ISSUER`（`https://<ref>.supabase.co/auth/v1`）。密碼中的特殊字元需 URL 編碼。
-
-### Q9：忘記密碼流程與信件範本設定
-Supabase 只儲存密碼雜湊，**無法也不應**在信中寄出原密碼。ai-platform 改用「驗證碼」流程：輸入信箱 → 收到信中的一次性驗證碼 → 輸入驗證碼 → 設定新密碼。驗證後網站仍維持鎖定（導覽列停用），直到新密碼設定完成並重新登入。
-
-必須修改信件範本：Supabase Dashboard → Authentication → Email Templates → **Reset Password**，內容改為顯示 `{{ .Token }}`，例如：
-```html
-<h2>重設密碼 / Reset password</h2>
-<p>您的驗證碼 / Your code：<strong>{{ .Token }}</strong></p>
-<p>驗證碼短時間內有效；若非本人操作請忽略此信。</p>
-```
-驗證碼位數可於 Authentication → Providers → Email 的 OTP Length 調整（本站接受 6–8 位數）。若仍使用舊的連結範本，連結流程同樣會先顯示「設定新密碼」畫面，不會直接登入。連結流程需將網站來源加入 URL Configuration 的 Redirect URLs。
-
-### 背景圖片授權
-`ai-platform/frontend/public/bg-light.jpg`、`bg-dark.jpg` 為 Unsplash 照片，依 Unsplash License 可免費商用，無需署名。
-
-### 啟動順序與 Ollama
-`ollama`（healthcheck 通過後）→ `ai-platform-backend` → `ai-platform-frontend`；`ai-dashboard-backend` → `ai-dashboard-frontend`。首次啟動 Ollama 會在背景下載 `OLLAMA_CHAT_MODEL`（預設 `qwen2.5:3b`），需要一些時間。主機連接埠可用 `OLLAMA_HOST_PORT` 調整。Windows/Mac 開發模式已啟用 `WATCHPACK_POLLING` 讓熱重載生效。
+- **為何 `docker compose up -d` 沒有啟動應用服務？**
+  所有應用服務皆設有 `profiles` 隔離，執行時必須加上 `--profile "*"` 或指定單一 profile（如 `--profile portfolio`）。
+- **`.local` 網域無法連線**
+  請確認本機 `hosts`（Windows：`C:\Windows\System32\drivers\etc\hosts`；Linux/macOS：`/etc/hosts`）已加入：
+  `127.0.0.1 portfolio.local ai-platform.local ai-dashboard.local`
+- **Windows 環境下 Ollama 出現 `exec /entrypoint.sh: no such file or directory`**
+  此為 CRLF 換行問題。專案已於 `.gitattributes` 強制相關腳本使用 LF，若仍發生請執行 `git add --renormalize .` 後執行 `docker compose build --no-cache ollama`。
+- **`ai-platform` 認證與重設密碼設定**
+  - **登入驗證**：前後端必須指向同一個 Supabase 專案（檢查 `NEXT_PUBLIC_SUPABASE_URL`、`SUPABASE_JWKS_URL`、`SUPABASE_JWT_ISSUER` 與 `DATABASE_URL`）。
+  - **忘記密碼（OTP 驗證碼流程）**：請至 Supabase Dashboard → **Authentication → Email Templates → Reset Password**，將範本改為顯示 `{{ .Token }}`；並於 **URL Configuration → Redirect URLs** 加入實際前端來源網址。
+  - **訪客登入**：由後端以 `APP_JWT_SECRET` 簽發系統 JWT（預設 12 小時有效），所有訪客共用展示帳號資料，請勿存放敏感資訊。
+  - **提示詞庫限制**：前後端皆限制最多儲存 10 筆，超過時後端回傳 HTTP `409`。
+- **靜態資源授權**
+  `ai-platform/frontend/public/bg-light.jpg` 與 `bg-dark.jpg` 採用 Unsplash 授權，可免費商用。
